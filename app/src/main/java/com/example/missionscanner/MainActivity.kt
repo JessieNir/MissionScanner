@@ -19,6 +19,7 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
 import java.security.MessageDigest
@@ -122,9 +123,9 @@ class MainActivity : AppCompatActivity() {
             val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
             textRecognizer.process(image)
                 .addOnSuccessListener { visionText ->
-                    val rawText = visionText.text
-                    if (rawText.contains("Mission") && rawText.contains("HASH")) {
-                        verifyFullText(rawText, fromManualEdit = false)
+                    val orderedText = reconstructOrderedText(visionText)
+                    if (orderedText.contains("Mission") && orderedText.contains("HASH")) {
+                        verifyFullText(orderedText, fromManualEdit = false)
                     }
                 }
                 .addOnCompleteListener {
@@ -133,6 +134,53 @@ class MainActivity : AppCompatActivity() {
         } else {
             imageProxy.close()
         }
+    }
+
+    /**
+     * מרכיב את הטקסט מחדש לפי הסדר האמיתי מלמעלה למטה (קואורדינטת Y)
+     * ומשמאל לימין (קואורדינטת X) כדי למנוע ערבוב שורות ועמודות
+     */
+    private fun reconstructOrderedText(visionText: Text): String {
+        val allLines = mutableListOf<Text.Line>()
+        for (block in visionText.textBlocks) {
+            allLines.addAll(block.lines)
+        }
+
+        // מיון השורות מלמעלה למטה
+        allLines.sortBy { it.boundingBox?.top ?: 0 }
+
+        // קיבוץ שורות שנמצאות באותו גובה אנכי (בטווח של 15 פיקסלים) לשורה אחת
+        val mergedRows = mutableListOf<MutableList<Text.Line>>()
+        for (line in allLines) {
+            val top = line.boundingBox?.top ?: 0
+            val existingRow = mergedRows.find { row ->
+                val rowTop = row.first().boundingBox?.top ?: 0
+                kotlin.math.abs(rowTop - top) < 18
+            }
+            if (existingRow != null) {
+                existingRow.add(line)
+            } else {
+                mergedRows.add(mutableListOf(line))
+            }
+        }
+
+        // בניית הטקסט המלא תוך שמירה על סדר משמאל לימין בכל שורה ושימור הזחות
+        val sb = StringBuilder()
+        for (row in mergedRows) {
+            row.sortBy { it.boundingBox?.left ?: 0 }
+            val lineText = row.joinToString(" ") { it.text }
+            // שחזור הזחה של 4 רווחים עבור Latitude ו-Longitude כפי שמופיע ב-PC
+            val formattedLine = if (lineText.trimStart().startsWith("Latitude") ||
+                lineText.trimStart().startsWith("Longitude")
+            ) {
+                "    ${lineText.trim()}"
+            } else {
+                lineText.trim()
+            }
+            sb.append(formattedLine).append("\n")
+        }
+
+        return sb.toString().trimEnd()
     }
 
     private fun verifyFullText(scannedText: String, fromManualEdit: Boolean) {
@@ -144,25 +192,26 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
-        // 1. חילוץ גוף ההודעה: מהמילה Mission ועד לפני המילה HASH (תואם ל-payload בפייתון)
-        val payloadPart = scannedText.substring(missionIndex, hashLabelIndex).trim()
+        // 1. חילוץ גוף ההודעה המדויק: מהמילה Mission ועד לפני השורה של HASH
+        // כולל כל הרווחים, הנקודותיים וירידות השורה ללא מחיקה!
+        val payloadPart = scannedText.substring(missionIndex, hashLabelIndex).trimEnd('\n', '\r')
 
-        // 2. איחוד 2 שורות ה-HASH שנסרקו מהמסך למחרוזת אחת רציפה ללא רווחים וירידות שורה
+        // 2. חילוץ ה-HASH שנסרק (איחוד 2 השורות ותיקון תווי OCR שגויים כמו S->5)
         var afterHashText = scannedText.substring(hashLabelIndex + 4)
-        // אם המשתמש עורך ידנית וקיימת שורת "Calculated HASH:", נתעלם ממנה בעת קריאת ה-HASH שנסרק
         val calcMarkerIndex = afterHashText.indexOf("Calculated HASH")
         if (calcMarkerIndex != -1) {
             afterHashText = afterHashText.substring(0, calcMarkerIndex)
         }
 
-        val scannedHashMerged = afterHashText
-            .replace(":", "")
-            .replace("\\s".toRegex(), "")
-            .lowercase()
+        val scannedHashMerged = normalizeHexOcr(
+            afterHashText
+                .replace(":", "")
+                .replace("\\s".toRegex(), "")
+                .lowercase()
+        )
 
-        // 3. חישוב SHA-256 זהה לאפליקציית ה-PC: הסרת כל הרווחים וירידות השורה ("".join(payload.split()))
-        val canonicalPayload = payloadPart.replace("\\s".toRegex(), "")
-        val calculatedHash = sha256(canonicalPayload)
+        // 3. חישוב SHA-256 מדויק על כל התווים כולל רווחים, נקודותיים וירידות שורה!
+        val calculatedHash = sha256(payloadPart)
 
         val isMatch = (calculatedHash == scannedHashMerged && scannedHashMerged.length == 64)
 
@@ -175,7 +224,6 @@ class MainActivity : AppCompatActivity() {
                 }
                 updateStatusUI(verified = true, message = "אומת בהצלחה! ה-HASH תואם.")
             } else {
-                // גם כשה-HASH אינו תואם, מציגים את ההודעה שזוהתה ואת ה-HASH שחושב בפועל
                 if (!fromManualEdit) {
                     val formattedScannedHash = formatHashTwoLines(scannedHashMerged)
                     val formattedCalcHash = formatHashTwoLines(calculatedHash)
@@ -190,6 +238,20 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+    }
+
+    /**
+     * מתקן טעויות OCR נפוצות בתווי Hexadecimal (0-9, a-f)
+     */
+    private fun normalizeHexOcr(raw: String): String {
+        return raw
+            .replace('s', '5')
+            .replace('o', '0')
+            .replace('q', '0')
+            .replace('g', '9')
+            .replace('z', '2')
+            .replace('i', '1')
+            .replace('l', '1')
     }
 
     private fun formatHashTwoLines(hash: String): String {
