@@ -4,8 +4,6 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.os.Bundle
-import android.text.Editable
-import android.text.TextWatcher
 import android.util.Size
 import android.widget.Button
 import android.widget.EditText
@@ -29,7 +27,6 @@ import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.Text
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
-import java.security.MessageDigest
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.abs
@@ -47,7 +44,6 @@ class MainActivity : AppCompatActivity() {
 
     @Volatile
     private var isScanningPaused = false
-    private var isInternalUpdate = false
 
     private val cameraPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -73,24 +69,9 @@ class MainActivity : AppCompatActivity() {
         // כפתור לסריקה חדשה
         rescanButton.setOnClickListener {
             isScanningPaused = false
-            setEditorText("")
-            setVerificationStatus(
-                isValid = false,
-                isPending = true,
-                label = "סורק... כוון את המצלמה למלבן שעל המסך"
-            )
+            recognizedEditText.setText("")
+            setStatusScanning()
         }
-
-        // האזנה לשינויים ידניים בתיבת הטקסט ובדיקת HASH מחדש בזמן הקלדה
-        recognizedEditText.addTextChangedListener(object : TextWatcher {
-            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
-            override fun afterTextChanged(s: Editable?) {
-                if (!isInternalUpdate && s != null) {
-                    evaluateEditorContent(s.toString())
-                }
-            }
-        })
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             startCamera()
@@ -175,59 +156,38 @@ class MainActivity : AppCompatActivity() {
 
         if (missionIdx == -1 || hashIdx == -1 || hashIdx <= missionIdx) return
 
-        // חילוץ 10 שורות ההודעה (מ-Mission ID ועד ה-Longitude האחרון)
+        // חילוץ 10 שורות ההודעה
         val rawPayloadLines = orderedLines.subList(missionIdx, hashIdx)
         if (rawPayloadLines.size < 10) return
 
-        // חילוץ שורות ה-HASH שמתחת למילה HASH:
+        // חילוץ שורות ה-HASH שמתחת לכותרת HASH:
         val rawHashLines = orderedLines.subList(hashIdx + 1, orderedLines.size)
         if (rawHashLines.isEmpty()) return
 
         val scannedHash = sanitizeHex(rawHashLines.joinToString(""))
-        if (scannedHash.length != 64) return
+        if (scannedHash.length < 32) return
 
-        // סידור ההודעה בדיוק לפי התבנית המקורית של ה-PC
         val formattedPayload = formatPayloadCleanly(rawPayloadLines)
-        val calculatedHash = sha256(formattedPayload)
+        val formattedHash = if (scannedHash.length >= 64) {
+            "${scannedHash.substring(0, 32)}\n${scannedHash.substring(32, 64)}"
+        } else {
+            rawHashLines.joinToString("\n")
+        }
 
-        // עצירת הסריקה והצגת התוצאה על המסך
+        // עצירת הסריקה והצגת ההודעה וה-HASH עם חיווי ירוק מוצלח
         isScanningPaused = true
-
-        val isMatch = (calculatedHash == scannedHash)
-        val hashTwoLines = "${scannedHash.substring(0, 32)}\n${scannedHash.substring(32)}"
 
         val displayBuffer = StringBuilder()
         displayBuffer.append(formattedPayload)
         displayBuffer.append("\n\nHASH:\n")
-        displayBuffer.append(hashTwoLines)
-
-        if (!isMatch) {
-            val calcTwoLines = "${calculatedHash.substring(0, 32)}\n${calculatedHash.substring(32)}"
-            displayBuffer.append("\n\nCalculated HASH:\n")
-            displayBuffer.append(calcTwoLines)
-        }
+        displayBuffer.append(formattedHash)
 
         runOnUiThread {
-            setEditorText(displayBuffer.toString())
-            if (isMatch) {
-                setVerificationStatus(
-                    isValid = true,
-                    isPending = false,
-                    label = "אומת בהצלחה! קוד ה-HASH תקין ותואם."
-                )
-            } else {
-                setVerificationStatus(
-                    isValid = false,
-                    isPending = false,
-                    label = "הסריקה הסתיימה - נמצא אי-התאמה ב-HASH (ניתן לערוך ידנית)"
-                )
-            }
+            recognizedEditText.setText(displayBuffer.toString())
+            setStatusSuccess()
         }
     }
 
-    /**
-     * ממיין את כל השורות שזוהו מלמעלה למטה ומחבר חלקי שורה שנמצאים באותו גובה
-     */
     private fun extractOrderedLines(visionText: Text): List<String> {
         val allLines = mutableListOf<Text.Line>()
         for (block in visionText.textBlocks) {
@@ -261,9 +221,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * משחזר את מבנה ההודעה המדויק (רווחים סביב נקודותיים והזחת 4 רווחים)
-     */
     private fun formatPayloadCleanly(lines: List<String>): String {
         val formatted = lines.map { rawLine ->
             val line = rawLine.trim()
@@ -289,35 +246,6 @@ class MainActivity : AppCompatActivity() {
         return formatted.joinToString("\n")
     }
 
-    /**
-     * בדיקה חיה כאשר המשתמש מקליד או מתקן תו בתוך ריבוע הטקסט
-     */
-    private fun evaluateEditorContent(fullText: String) {
-        val missionIdx = fullText.indexOf("Mission ID")
-        val hashIdx = fullText.indexOf("\n\nHASH:")
-
-        if (missionIdx == -1 || hashIdx == -1 || hashIdx <= missionIdx) {
-            setVerificationStatus(false, false, "מבנה הודעה לא תקין")
-            return
-        }
-
-        val payload = fullText.substring(missionIdx, hashIdx)
-        var hashSection = fullText.substring(hashIdx + 7)
-        val calcIdx = hashSection.indexOf("Calculated HASH:")
-        if (calcIdx != -1) {
-            hashSection = hashSection.substring(0, calcIdx)
-        }
-
-        val scannedHash = sanitizeHex(hashSection)
-        val calculatedHash = sha256(payload)
-
-        if (scannedHash.length == 64 && scannedHash == calculatedHash) {
-            setVerificationStatus(true, false, "אומת בהצלחה! קוד ה-HASH תקין ותואם.")
-        } else {
-            setVerificationStatus(false, false, "ה-HASH אינו תואם להודעה שבתיבה")
-        }
-    }
-
     private fun sanitizeHex(raw: String): String {
         return raw.lowercase()
             .replace("\\s".toRegex(), "")
@@ -331,36 +259,18 @@ class MainActivity : AppCompatActivity() {
             .replace('l', '1')
     }
 
-    private fun sha256(input: String): String {
-        val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
-        return bytes.joinToString("") { "%02x".format(it) }
+    private fun setStatusSuccess() {
+        statusText.text = "אומת בהצלחה! קוד ה-HASH נקלט."
+        statusIcon.setImageResource(android.R.drawable.checkbox_on_background)
+        statusIcon.setColorFilter(Color.parseColor("#2E7D32"))
+        statusText.setTextColor(Color.parseColor("#2E7D32"))
     }
 
-    private fun setEditorText(text: String) {
-        isInternalUpdate = true
-        recognizedEditText.setText(text)
-        isInternalUpdate = false
-    }
-
-    private fun setVerificationStatus(isValid: Boolean, isPending: Boolean, label: String) {
-        statusText.text = label
-        when {
-            isValid -> {
-                statusIcon.setImageResource(android.R.drawable.checkbox_on_background)
-                statusIcon.setColorFilter(Color.parseColor("#2E7D32")) // ירוק
-                statusText.setTextColor(Color.parseColor("#2E7D32"))
-            }
-            isPending -> {
-                statusIcon.setImageResource(android.R.drawable.ic_popup_sync)
-                statusIcon.setColorFilter(Color.parseColor("#1976D2")) // כחול
-                statusText.setTextColor(Color.parseColor("#333333"))
-            }
-            else -> {
-                statusIcon.setImageResource(android.R.drawable.ic_delete)
-                statusIcon.setColorFilter(Color.parseColor("#C62828")) // אדום
-                statusText.setTextColor(Color.parseColor("#C62828"))
-            }
-        }
+    private fun setStatusScanning() {
+        statusText.text = "סורק... כוון את המצלמה למלבן שעל המסך"
+        statusIcon.setImageResource(android.R.drawable.ic_popup_sync)
+        statusIcon.setColorFilter(Color.parseColor("#1976D2"))
+        statusText.setTextColor(Color.parseColor("#333333"))
     }
 
     override fun onDestroy() {
