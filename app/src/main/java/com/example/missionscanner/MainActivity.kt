@@ -15,7 +15,11 @@ import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.OptIn
 import androidx.appcompat.app.AppCompatActivity
-import androidx.camera.core.*
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ExperimentalGetImage
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -29,7 +33,6 @@ import java.security.MessageDigest
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.abs
-import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
 
@@ -44,17 +47,15 @@ class MainActivity : AppCompatActivity() {
 
     @Volatile
     private var isScanningPaused = false
-    private var isProgrammaticUpdate = false
+    private var isInternalUpdate = false
 
-    // מנגנון קונצנזוס: דורש 3 קריאות זהות ברצף כדי להבטיח 100% דיוק ואמינות לפני עצירה
-    private var lastCandidateFullText: String? = null
-    private var consecutiveIdenticalFrames = 0
-    private val REQUIRED_CONSISTENT_FRAMES = 3
-
-    private val requestPermissionLauncher =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
-            if (isGranted) startCamera()
-            else Toast.makeText(this, "נדרשת הרשאת מצלמה לסריקה", Toast.LENGTH_LONG).show()
+    private val cameraPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) {
+                startCamera()
+            } else {
+                Toast.makeText(this, "נדרשת הרשאת מצלמה כדי לסרוק", Toast.LENGTH_LONG).show()
+            }
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -69,25 +70,24 @@ class MainActivity : AppCompatActivity() {
 
         cameraExecutor = Executors.newSingleThreadExecutor()
 
-        // הפעלת סריקה מחדש מתבצעת אך ורק בלחיצה על הכפתור
+        // כפתור לסריקה חדשה
         rescanButton.setOnClickListener {
-            lastCandidateFullText = null
-            consecutiveIdenticalFrames = 0
             isScanningPaused = false
-            setEditTextSafely("")
-            updateStatusUI(
-                state = ScanState.SCANNING,
-                message = "סורק בדיוק מקסימלי... החזק יציב מול המלבן"
+            setEditorText("")
+            setVerificationStatus(
+                isValid = false,
+                isPending = true,
+                label = "סורק... כוון את המצלמה למלבן שעל המסך"
             )
         }
 
-        // בדיקת HASH מחודשת בעת עריכה ידנית בתיבת הטקסט
+        // האזנה לשינויים ידניים בתיבת הטקסט ובדיקת HASH מחדש בזמן הקלדה
         recognizedEditText.addTextChangedListener(object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
-                if (!isProgrammaticUpdate && s != null && s.isNotEmpty()) {
-                    verifyFullText(s.toString(), fromManualEdit = true)
+                if (!isInternalUpdate && s != null) {
+                    evaluateEditorContent(s.toString())
                 }
             }
         })
@@ -95,7 +95,7 @@ class MainActivity : AppCompatActivity() {
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
             startCamera()
         } else {
-            requestPermissionLauncher.launch(Manifest.permission.CAMERA)
+            cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
         }
     }
 
@@ -103,11 +103,11 @@ class MainActivity : AppCompatActivity() {
         val cameraProviderFuture = ProcessCameraProvider.getInstance(this)
         cameraProviderFuture.addListener({
             val cameraProvider = cameraProviderFuture.get()
+
             val preview = Preview.Builder().build().also {
                 it.setSurfaceProvider(previewView.surfaceProvider)
             }
 
-            // בחירת רזולוציה גבוהה (Full HD+) לדיוק OCR מקסימלי על חשבון זמן עיבוד
             val resolutionSelector = ResolutionSelector.Builder()
                 .setResolutionStrategy(
                     ResolutionStrategy(
@@ -121,16 +121,20 @@ class MainActivity : AppCompatActivity() {
                 .setResolutionSelector(resolutionSelector)
                 .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                 .build()
-                .also {
-                    it.setAnalyzer(cameraExecutor) { imageProxy ->
-                        processImageProxy(imageProxy)
+                .also { analyzer ->
+                    analyzer.setAnalyzer(cameraExecutor) { imageProxy ->
+                        analyzeFrame(imageProxy)
                     }
                 }
 
-            val cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
             try {
                 cameraProvider.unbindAll()
-                cameraProvider.bindToLifecycle(this, cameraSelector, preview, imageAnalyzer)
+                cameraProvider.bindToLifecycle(
+                    this,
+                    CameraSelector.DEFAULT_BACK_CAMERA,
+                    preview,
+                    imageAnalyzer
+                )
             } catch (e: Exception) {
                 e.printStackTrace()
             }
@@ -138,307 +142,225 @@ class MainActivity : AppCompatActivity() {
     }
 
     @OptIn(ExperimentalGetImage::class)
-    private fun processImageProxy(imageProxy: ImageProxy) {
+    private fun analyzeFrame(imageProxy: ImageProxy) {
         if (isScanningPaused) {
             imageProxy.close()
             return
         }
 
         val mediaImage = imageProxy.image
-        if (mediaImage != null) {
-            val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
-            textRecognizer.process(image)
-                .addOnSuccessListener { visionText ->
-                    if (isScanningPaused) return@addOnSuccessListener
-
-                    val reconstructed = reconstructExactFormatText(visionText)
-                    if (reconstructed != null) {
-                        handleCandidateScan(reconstructed)
-                    }
-                }
-                .addOnCompleteListener {
-                    imageProxy.close()
-                }
-        } else {
+        if (mediaImage == null) {
             imageProxy.close()
-        }
-    }
-
-    /**
-     * משחזר את ההודעה בדיוק מוחלט כפי שהיא מוצגת במקור (כולל כמות רווחים מדויקת בכל שורה,
-     * הזחות של 4 רווחים וסימני פיסוק) על ידי ניתוח מיקום הפיקסלים של כל אלמנט ותו.
-     */
-    private fun reconstructExactFormatText(visionText: Text): String? {
-        val allElements = mutableListOf<Text.Element>()
-        for (block in visionText.textBlocks) {
-            for (line in block.lines) {
-                allElements.addAll(line.elements)
-            }
-        }
-        if (allElements.isEmpty()) return null
-
-        // חישוב גובה ורוחב ממוצע של תו בודד בגופן Monospace (Consolas)
-        val charWidths = allElements.mapNotNull { el ->
-            val box = el.boundingBox
-            if (box != null && el.text.isNotEmpty()) box.width().toFloat() / el.text.length else null
-        }
-        val avgCharWidth = if (charWidths.isNotEmpty()) charWidths.average().toFloat() else 14f
-
-        val lineHeights = allElements.mapNotNull { it.boundingBox?.height() }
-        val avgLineHeight = if (lineHeights.isNotEmpty()) lineHeights.average().toFloat() else 24f
-
-        // מיון כל המילים/אלמנטים מלמעלה למטה
-        allElements.sortBy { it.boundingBox?.centerY() ?: 0 }
-
-        // קיבוץ אלמנטים השייכים לאותה שורה פיזית על המסך
-        val rows = mutableListOf<MutableList<Text.Element>>()
-        for (el in allElements) {
-            val cy = el.boundingBox?.centerY() ?: continue
-            val targetRow = rows.find { row ->
-                val rowCy = row.mapNotNull { it.boundingBox?.centerY() }.average()
-                abs(rowCy - cy) < (avgLineHeight * 0.55f)
-            }
-            if (targetRow != null) {
-                targetRow.add(el)
-            } else {
-                rows.add(mutableListOf(el))
-            }
+            return
         }
 
-        // מיון השורות מלמעלה למטה וכל שורה משמאל לימין
-        rows.sortBy { row -> row.mapNotNull { it.boundingBox?.top }.minOrNull() ?: 0 }
-        for (row in rows) {
-            row.sortBy { it.boundingBox?.left ?: 0 }
-        }
-
-        // מציאת שורת ההתחלה ("Mission") ושורת הסיום ("HASH")
-        val startRowIdx = rows.indexOfFirst { row -> row.firstOrNull()?.text?.startsWith("Mission") == true }
-        val hashRowIdx = rows.indexOfFirst { row -> row.firstOrNull()?.text?.startsWith("HASH") == true }
-
-        // מוודאים שכל ההודעה נמצאת בפריים (לפחות 10 שורות גוף + שורת HASH + שורות ה-HASH עצמו)
-        if (startRowIdx == -1 || hashRowIdx == -1 || hashRowIdx - startRowIdx < 10 || hashRowIdx + 1 >= rows.size) {
-            return null
-        }
-
-        // קו הייחוס השמאלי (העמודה של המילה Mission)
-        val baseLeft = rows[startRowIdx].first().boundingBox?.left ?: 0
-
-        val outputLines = mutableListOf<String>()
-
-        // שחזור מדויק של כל שורה בגוף ההודעה (מהשורה של Mission עד השורה שלפני HASH)
-        for (i in startRowIdx until hashRowIdx) {
-            val row = rows[i]
-            val rowLeft = row.first().boundingBox?.left ?: baseLeft
-            val indentSpacesCount = ((rowLeft - baseLeft) / avgCharWidth).roundToInt().coerceAtLeast(0)
-
-            // הצמדה מדויקת לתבנית המקורית: 4 רווחים עבור שורות פנימיות, 0 עבור שורות ראשיות
-            val exactIndent = if (indentSpacesCount >= 2) "    " else ""
-
-            val lineBuilder = StringBuilder(exactIndent)
-            for (j in row.indices) {
-                val currentEl = row[j]
-                if (j > 0) {
-                    val prevEl = row[j - 1]
-                    val gapPx = (currentEl.boundingBox?.left ?: 0) - (prevEl.boundingBox?.right ?: 0)
-                    // חישוב כמות הרווחים המדויקת בין אלמנטים באותה שורה
-                    val spaceCount = (gapPx / avgCharWidth).roundToInt().coerceAtLeast(1)
-                    lineBuilder.append(" ".repeat(spaceCount))
+        val inputImage = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
+        textRecognizer.process(inputImage)
+            .addOnSuccessListener { visionText ->
+                if (!isScanningPaused) {
+                    handleOcrResult(visionText)
                 }
-                lineBuilder.append(currentEl.text)
             }
+            .addOnCompleteListener {
+                imageProxy.close()
+            }
+    }
 
-            // הבטחת תצורה מדויקת של רווח אחד לפני ואחרי נקודותיים בשדות ערך (כמו "Mission ID : ...")
-            val normalizedLine = normalizeFieldSpacing(lineBuilder.toString())
-            outputLines.add(normalizedLine)
+    private fun handleOcrResult(visionText: Text) {
+        val orderedLines = extractOrderedLines(visionText)
+        if (orderedLines.isEmpty()) return
+
+        val missionIdx = orderedLines.indexOfFirst { it.contains("Mission ID", ignoreCase = true) }
+        val hashIdx = orderedLines.indexOfFirst { it.startsWith("HASH", ignoreCase = true) }
+
+        if (missionIdx == -1 || hashIdx == -1 || hashIdx <= missionIdx) return
+
+        // חילוץ 10 שורות ההודעה (מ-Mission ID ועד ה-Longitude האחרון)
+        val rawPayloadLines = orderedLines.subList(missionIdx, hashIdx)
+        if (rawPayloadLines.size < 10) return
+
+        // חילוץ שורות ה-HASH שמתחת למילה HASH:
+        val rawHashLines = orderedLines.subList(hashIdx + 1, orderedLines.size)
+        if (rawHashLines.isEmpty()) return
+
+        val scannedHash = sanitizeHex(rawHashLines.joinToString(""))
+        if (scannedHash.length != 64) return
+
+        // סידור ההודעה בדיוק לפי התבנית המקורית של ה-PC
+        val formattedPayload = formatPayloadCleanly(rawPayloadLines)
+        val calculatedHash = sha256(formattedPayload)
+
+        // עצירת הסריקה והצגת התוצאה על המסך
+        isScanningPaused = true
+
+        val isMatch = (calculatedHash == scannedHash)
+        val hashTwoLines = "${scannedHash.substring(0, 32)}\n${scannedHash.substring(32)}"
+
+        val displayBuffer = StringBuilder()
+        displayBuffer.append(formattedPayload)
+        displayBuffer.append("\n\nHASH:\n")
+        displayBuffer.append(hashTwoLines)
+
+        if (!isMatch) {
+            val calcTwoLines = "${calculatedHash.substring(0, 32)}\n${calculatedHash.substring(32)}"
+            displayBuffer.append("\n\nCalculated HASH:\n")
+            displayBuffer.append(calcTwoLines)
         }
 
-        val payloadExact = outputLines.joinToString("\n")
-
-        // חילוץ כל שורות ה-HASH שמתחת לכותרת HASH:
-        val rawHashChars = StringBuilder()
-        for (i in (hashRowIdx + 1) until rows.size) {
-            for (el in rows[i]) {
-                rawHashChars.append(el.text)
+        runOnUiThread {
+            setEditorText(displayBuffer.toString())
+            if (isMatch) {
+                setVerificationStatus(
+                    isValid = true,
+                    isPending = false,
+                    label = "אומת בהצלחה! קוד ה-HASH תקין ותואם."
+                )
+            } else {
+                setVerificationStatus(
+                    isValid = false,
+                    isPending = false,
+                    label = "הסריקה הסתיימה - נמצא אי-התאמה ב-HASH (ניתן לערוך ידנית)"
+                )
             }
         }
-
-        val cleanScannedHash = cleanHexString(rawHashChars.toString())
-        if (cleanScannedHash.length != 64) {
-            return null
-        }
-
-        val formattedHash = formatHashTwoLines(cleanScannedHash)
-        return "$payloadExact\n\nHASH:\n$formattedHash"
     }
 
     /**
-     * מוודא שהרווחים סביב הנקודותיים תואמים ב-100% להודעה המקורית:
-     * - כותרת בלוק ("Location:", "Destination:") -> ללא רווח לפני הנקודותיים
-     * - שדה ערך ("Mission ID : ...", "    Latitude : ...") -> רווח אחד לפני ורווח אחד אחרי הנקודותיים
+     * ממיין את כל השורות שזוהו מלמעלה למטה ומחבר חלקי שורה שנמצאים באותו גובה
      */
-    private fun normalizeFieldSpacing(line: String): String {
-        val leadingSpaces = line.takeWhile { it == ' ' }
-        val content = line.substring(leadingSpaces.length)
+    private fun extractOrderedLines(visionText: Text): List<String> {
+        val allLines = mutableListOf<Text.Line>()
+        for (block in visionText.textBlocks) {
+            allLines.addAll(block.lines)
+        }
+        if (allLines.isEmpty()) return emptyList()
 
-        if (content.startsWith("Location") || content.startsWith("Destination")) {
-            return "$leadingSpaces${content.replace("\\s*:.*".toRegex(), ":")}"
+        allLines.sortBy { it.boundingBox?.top ?: 0 }
+
+        val rows = mutableListOf<MutableList<Text.Line>>()
+        for (line in allLines) {
+            val top = line.boundingBox?.top ?: 0
+            val height = line.boundingBox?.height() ?: 20
+            val tolerance = (height * 0.5).toInt().coerceAtLeast(12)
+
+            val matchingRow = rows.find { existingRow ->
+                val rowTop = existingRow.first().boundingBox?.top ?: 0
+                abs(rowTop - top) <= tolerance
+            }
+
+            if (matchingRow != null) {
+                matchingRow.add(line)
+            } else {
+                rows.add(mutableListOf(line))
+            }
         }
 
-        val colonIdx = content.indexOf(':')
-        if (colonIdx != -1) {
-            val key = content.substring(0, colonIdx).trim()
-            val value = content.substring(colonIdx + 1).trim()
-            return "$leadingSpaces$key : $value"
+        return rows.map { row ->
+            row.sortBy { it.boundingBox?.left ?: 0 }
+            row.joinToString(" ") { it.text.trim() }.trim()
         }
-        return line
     }
 
     /**
-     * בודק עקביות על פני מספר פריימים רצופים לפני קבלת החלטה סופית ועצירת הסריקה.
+     * משחזר את מבנה ההודעה המדויק (רווחים סביב נקודותיים והזחת 4 רווחים)
      */
-    private fun handleCandidateScan(candidateFullText: String) {
-        val missionIndex = candidateFullText.indexOf("Mission")
-        val hashIndex = candidateFullText.indexOf("\n\nHASH:\n")
-        if (missionIndex == -1 || hashIndex == -1) return
+    private fun formatPayloadCleanly(lines: List<String>): String {
+        val formatted = lines.map { rawLine ->
+            val line = rawLine.trim()
+            when {
+                line.startsWith("Location", ignoreCase = true) -> "Location:"
+                line.startsWith("Destination", ignoreCase = true) -> "Destination:"
+                line.startsWith("Latitude", ignoreCase = true) -> {
+                    val value = line.substringAfter(":", line.substringAfter("Latitude")).trim()
+                    "    Latitude : $value"
+                }
+                line.startsWith("Longitude", ignoreCase = true) -> {
+                    val value = line.substringAfter(":", line.substringAfter("Longitude")).trim()
+                    "    Longitude : $value"
+                }
+                line.contains(":") -> {
+                    val key = line.substringBefore(":").trim()
+                    val value = line.substringAfter(":").trim()
+                    "$key : $value"
+                }
+                else -> line
+            }
+        }
+        return formatted.joinToString("\n")
+    }
 
-        val payload = candidateFullText.substring(missionIndex, hashIndex)
-        val scannedHash = candidateFullText.substring(hashIndex + 8).replace("\n", "")
+    /**
+     * בדיקה חיה כאשר המשתמש מקליד או מתקן תו בתוך ריבוע הטקסט
+     */
+    private fun evaluateEditorContent(fullText: String) {
+        val missionIdx = fullText.indexOf("Mission ID")
+        val hashIdx = fullText.indexOf("\n\nHASH:")
+
+        if (missionIdx == -1 || hashIdx == -1 || hashIdx <= missionIdx) {
+            setVerificationStatus(false, false, "מבנה הודעה לא תקין")
+            return
+        }
+
+        val payload = fullText.substring(missionIdx, hashIdx)
+        var hashSection = fullText.substring(hashIdx + 7)
+        val calcIdx = hashSection.indexOf("Calculated HASH:")
+        if (calcIdx != -1) {
+            hashSection = hashSection.substring(0, calcIdx)
+        }
+
+        val scannedHash = sanitizeHex(hashSection)
         val calculatedHash = sha256(payload)
 
-        // אם ה-HASH תואם מיד ב-100% - זו הוכחה מתמטית שכל תו ורווח נקראו מושלם!
-        if (calculatedHash == scannedHash) {
-            isScanningPaused = true
-            verifyFullText(candidateFullText, fromManualEdit = false)
-            return
-        }
-
-        // אם ה-HASH לא תואם, נדרוש 3 פריימים זהים לחלוטין ברצף כדי לוודא שזו לא טעות צילום רגעית
-        if (candidateFullText == lastCandidateFullText) {
-            consecutiveIdenticalFrames++
+        if (scannedHash.length == 64 && scannedHash == calculatedHash) {
+            setVerificationStatus(true, false, "אומת בהצלחה! קוד ה-HASH תקין ותואם.")
         } else {
-            lastCandidateFullText = candidateFullText
-            consecutiveIdenticalFrames = 1
-        }
-
-        runOnUiThread {
-            updateStatusUI(
-                state = ScanState.SCANNING,
-                message = "מאמת קריאה ($consecutiveIdenticalFrames/$REQUIRED_CONSISTENT_FRAMES)..."
-            )
-        }
-
-        if (consecutiveIdenticalFrames >= REQUIRED_CONSISTENT_FRAMES) {
-            isScanningPaused = true
-            verifyFullText(candidateFullText, fromManualEdit = false)
+            setVerificationStatus(false, false, "ה-HASH אינו תואם להודעה שבתיבה")
         }
     }
 
-    private fun verifyFullText(fullText: String, fromManualEdit: Boolean) {
-        val missionIndex = fullText.indexOf("Mission")
-        val hashLabelIndex = fullText.indexOf("HASH")
-
-        if (missionIndex == -1 || hashLabelIndex == -1 || hashLabelIndex <= missionIndex) {
-            runOnUiThread {
-                if (!fromManualEdit) setEditTextSafely(fullText)
-                updateStatusUI(ScanState.ERROR, "הסריקה נעצרה: מבנה הודעה לא תקין")
-            }
-            return
-        }
-
-        // חילוץ גוף ההודעה המדויק כולל כל הרווחים, ההזחות וירידות השורה (ללא חיתוך רווחים פנימיים)
-        val payloadPart = fullText.substring(missionIndex, hashLabelIndex).trimEnd('\n', '\r')
-
-        var afterHashText = fullText.substring(hashLabelIndex + 4)
-        val calcMarkerIndex = afterHashText.indexOf("Calculated HASH")
-        if (calcMarkerIndex != -1) {
-            afterHashText = afterHashText.substring(0, calcMarkerIndex)
-        }
-
-        val scannedHashClean = cleanHexString(afterHashText)
-        val calculatedHash = sha256(payloadPart)
-        val isMatch = (calculatedHash == scannedHashClean && scannedHashClean.length == 64)
-
-        runOnUiThread {
-            if (!fromManualEdit) {
-                val formattedScannedHash = formatHashTwoLines(scannedHashClean)
-                val formattedCalcHash = formatHashTwoLines(calculatedHash)
-
-                if (isMatch) {
-                    setEditTextSafely(
-                        "$payloadPart\n\n" +
-                        "HASH:\n$formattedScannedHash"
-                    )
-                } else {
-                    setEditTextSafely(
-                        "$payloadPart\n\n" +
-                        "HASH:\n$formattedScannedHash\n\n" +
-                        "Calculated HASH:\n$formattedCalcHash"
-                    )
-                }
-            }
-
-            if (isMatch) {
-                updateStatusUI(
-                    state = ScanState.SUCCESS,
-                    message = "אומת בהצלחה (100%): ה-HASH תואם בדיוק!"
-                )
-            } else {
-                updateStatusUI(
-                    state = ScanState.ERROR,
-                    message = "הסריקה נעצרה: ה-HASH אינו תואם!"
-                )
-            }
-        }
-    }
-
-    private fun cleanHexString(raw: String): String {
-        return raw
-            .replace(":", "")
+    private fun sanitizeHex(raw: String): String {
+        return raw.lowercase()
             .replace("\\s".toRegex(), "")
-            .lowercase()
-            .filter { it in '0'..'9' || it in 'a'..'f' }
-    }
-
-    private fun formatHashTwoLines(hash: String): String {
-        return if (hash.length > 32) {
-            "${hash.substring(0, 32)}\n${hash.substring(32)}"
-        } else {
-            hash
-        }
-    }
-
-    private fun setEditTextSafely(text: String) {
-        isProgrammaticUpdate = true
-        recognizedEditText.setText(text)
-        isProgrammaticUpdate = false
-    }
-
-    private enum class ScanState { SCANNING, SUCCESS, ERROR }
-
-    private fun updateStatusUI(state: ScanState, message: String) {
-        statusText.text = message
-        when (state) {
-            ScanState.SCANNING -> {
-                statusIcon.setImageResource(android.R.drawable.ic_popup_sync)
-                statusIcon.setColorFilter(Color.parseColor("#333333"))
-                statusText.setTextColor(Color.parseColor("#333333"))
-            }
-            ScanState.SUCCESS -> {
-                statusIcon.setImageResource(android.R.drawable.checkbox_on_background)
-                statusIcon.setColorFilter(Color.parseColor("#2E7D32"))
-                statusText.setTextColor(Color.parseColor("#2E7D32"))
-            }
-            ScanState.ERROR -> {
-                statusIcon.setImageResource(android.R.drawable.ic_delete)
-                statusIcon.setColorFilter(Color.parseColor("#D32F2F"))
-                statusText.setTextColor(Color.parseColor("#D32F2F"))
-            }
-        }
+            .replace(":", "")
+            .replace('s', '5')
+            .replace('o', '0')
+            .replace('q', '0')
+            .replace('g', '9')
+            .replace('z', '2')
+            .replace('i', '1')
+            .replace('l', '1')
     }
 
     private fun sha256(input: String): String {
         val bytes = MessageDigest.getInstance("SHA-256").digest(input.toByteArray(Charsets.UTF_8))
         return bytes.joinToString("") { "%02x".format(it) }
+    }
+
+    private fun setEditorText(text: String) {
+        isInternalUpdate = true
+        recognizedEditText.setText(text)
+        isInternalUpdate = false
+    }
+
+    private fun setVerificationStatus(isValid: Boolean, isPending: Boolean, label: String) {
+        statusText.text = label
+        when {
+            isValid -> {
+                statusIcon.setImageResource(android.R.drawable.checkbox_on_background)
+                statusIcon.setColorFilter(Color.parseColor("#2E7D32")) // ירוק
+                statusText.setTextColor(Color.parseColor("#2E7D32"))
+            }
+            isPending -> {
+                statusIcon.setImageResource(android.R.drawable.ic_popup_sync)
+                statusIcon.setColorFilter(Color.parseColor("#1976D2")) // כחול
+                statusText.setTextColor(Color.parseColor("#333333"))
+            }
+            else -> {
+                statusIcon.setImageResource(android.R.drawable.ic_delete)
+                statusIcon.setColorFilter(Color.parseColor("#C62828")) // אדום
+                statusText.setTextColor(Color.parseColor("#C62828"))
+            }
+        }
     }
 
     override fun onDestroy() {
