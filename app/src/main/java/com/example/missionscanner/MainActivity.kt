@@ -38,7 +38,7 @@ class MainActivity : AppCompatActivity() {
 
     @Volatile
     private var isVerified = false
-    private var isUserEditing = false
+    private var isProgrammaticUpdate = false
 
     private val requestPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { isGranted ->
@@ -60,8 +60,9 @@ class MainActivity : AppCompatActivity() {
 
         rescanButton.setOnClickListener {
             isVerified = false
-            isUserEditing = false
+            isProgrammaticUpdate = true
             recognizedEditText.setText("")
+            isProgrammaticUpdate = false
             updateStatusUI(verified = false, message = "סורק מחדש... כוון אל המלבן")
         }
 
@@ -69,7 +70,7 @@ class MainActivity : AppCompatActivity() {
             override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
-                if (isUserEditing && s != null) {
+                if (!isProgrammaticUpdate && s != null) {
                     verifyFullText(s.toString(), fromManualEdit = true)
                 }
             }
@@ -143,34 +144,66 @@ class MainActivity : AppCompatActivity() {
             return
         }
 
+        // 1. חילוץ גוף ההודעה: מהמילה Mission ועד לפני המילה HASH (תואם ל-payload בפייתון)
         val payloadPart = scannedText.substring(missionIndex, hashLabelIndex).trim()
 
-        val rawHashPart = scannedText.substring(hashLabelIndex + 4)
+        // 2. איחוד 2 שורות ה-HASH שנסרקו מהמסך למחרוזת אחת רציפה ללא רווחים וירידות שורה
+        var afterHashText = scannedText.substring(hashLabelIndex + 4)
+        // אם המשתמש עורך ידנית וקיימת שורת "Calculated HASH:", נתעלם ממנה בעת קריאת ה-HASH שנסרק
+        val calcMarkerIndex = afterHashText.indexOf("Calculated HASH")
+        if (calcMarkerIndex != -1) {
+            afterHashText = afterHashText.substring(0, calcMarkerIndex)
+        }
+
+        val scannedHashMerged = afterHashText
             .replace(":", "")
             .replace("\\s".toRegex(), "")
             .lowercase()
 
+        // 3. חישוב SHA-256 זהה לאפליקציית ה-PC: הסרת כל הרווחים וירידות השורה ("".join(payload.split()))
         val canonicalPayload = payloadPart.replace("\\s".toRegex(), "")
         val calculatedHash = sha256(canonicalPayload)
 
+        val isMatch = (calculatedHash == scannedHashMerged && scannedHashMerged.length == 64)
+
         runOnUiThread {
-            if (calculatedHash == rawHashPart && rawHashPart.length == 64) {
+            if (isMatch) {
                 isVerified = true
                 if (!fromManualEdit) {
-                    isUserEditing = false
-                    val formattedHash = "${rawHashPart.substring(0, 32)}\n${rawHashPart.substring(32)}"
-                    recognizedEditText.setText("$payloadPart\nHASH:\n$formattedHash")
-                    isUserEditing = true
+                    val formattedScannedHash = formatHashTwoLines(scannedHashMerged)
+                    setEditTextSafely("$payloadPart\n\nHASH:\n$formattedScannedHash")
                 }
                 updateStatusUI(verified = true, message = "אומת בהצלחה! ה-HASH תואם.")
             } else {
+                // גם כשה-HASH אינו תואם, מציגים את ההודעה שזוהתה ואת ה-HASH שחושב בפועל
                 if (!fromManualEdit) {
-                    updateStatusUI(verified = false, message = "HASH לא תואם - מנסה לצלם שוב...")
+                    val formattedScannedHash = formatHashTwoLines(scannedHashMerged)
+                    val formattedCalcHash = formatHashTwoLines(calculatedHash)
+                    setEditTextSafely(
+                        "$payloadPart\n\n" +
+                        "HASH (Scanned):\n$formattedScannedHash\n\n" +
+                        "Calculated HASH:\n$formattedCalcHash"
+                    )
+                    updateStatusUI(verified = false, message = "HASH לא תואם - ממשיך לסרוק...")
                 } else {
                     updateStatusUI(verified = false, message = "הטקסט נערך - ה-HASH אינו תואם!")
                 }
             }
         }
+    }
+
+    private fun formatHashTwoLines(hash: String): String {
+        return if (hash.length > 32) {
+            "${hash.substring(0, 32)}\n${hash.substring(32)}"
+        } else {
+            hash
+        }
+    }
+
+    private fun setEditTextSafely(text: String) {
+        isProgrammaticUpdate = true
+        recognizedEditText.setText(text)
+        isProgrammaticUpdate = false
     }
 
     private fun updateStatusUI(verified: Boolean, message: String) {
